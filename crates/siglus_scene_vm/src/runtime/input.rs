@@ -550,6 +550,20 @@ impl InputState {
         }
     }
 
+    /// Cancels an active mouse button press without recording an up/click edge.
+    pub fn clear_mouse_button(&mut self, b: VmMouseButton) {
+        let vk = match b {
+            VmMouseButton::Left => 0x01,
+            VmMouseButton::Right => 0x02,
+            VmMouseButton::Middle => 0x04,
+            VmMouseButton::Other(_) => return,
+        };
+        self.keys[vk].clear_all();
+        if self.last_mouse_down == Some(b) {
+            self.last_mouse_down = None;
+        }
+    }
+
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.note_keyboard_mouse_activity();
         self.mouse_x = x;
@@ -718,5 +732,20 @@ mod joypad_mode_tests {
         // grow the table implicitly.
         input.on_joypad_key_down(32);
         assert!(!input.joypad_is_down(32));
+    }
+
+    #[test]
+    fn clear_mouse_button_cancels_press_without_click_edge() {
+        let mut input = InputState::default();
+        input.on_mouse_down(super::VmMouseButton::Left);
+        assert!(input.is_mouse_down(super::VmMouseButton::Left));
+        assert!(input.vk_down_stock(0x01));
+
+        input.clear_mouse_button(super::VmMouseButton::Left);
+        assert!(!input.is_mouse_down(super::VmMouseButton::Left));
+        assert!(!input.vk_down_stock(0x01));
+        assert!(!input.vk_up_stock(0x01));
+        assert!(!input.vk_down_up_stock(0x01));
+        assert_eq!(input.last_mouse_down, None);
     }
 }

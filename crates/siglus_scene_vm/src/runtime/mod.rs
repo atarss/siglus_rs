@@ -4379,6 +4379,17 @@ impl CommandContext {
         }
     }
 
+    pub fn cancel_mouse_button(&mut self, b: input::VmMouseButton) {
+        self.on_mouse_move(-1, -1);
+        if matches!(b, input::VmMouseButton::Left) {
+            self.globals.selbtn.pressed_index = None;
+            self.globals.selbtn.pressed_inside = false;
+            let _ = self.handle_object_button_mouse_up(b);
+        }
+        self.input.clear_mouse_button(b);
+        self.script_input.clear_mouse_button(b);
+    }
+
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
         let before = self.input.wheel_notches();
         self.input.on_mouse_wheel(delta_y);

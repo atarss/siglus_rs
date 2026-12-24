@@ -303,6 +303,73 @@ pub unsafe extern "C" fn siglus_ios_touch(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_mouse_move(handle: *mut c_void, x_points: f64, y_points: f64) {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
+        return;
+    };
+    host.mouse_move(x_points, y_points);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_mouse_button(handle: *mut c_void, button: i32, pressed: i32) {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
+        return;
+    };
+    let btn = match button {
+        0 => crate::runtime::input::VmMouseButton::Left,
+        1 => crate::runtime::input::VmMouseButton::Right,
+        2 => crate::runtime::input::VmMouseButton::Middle,
+        _ => return,
+    };
+    if pressed != 0 {
+        host.mouse_down(btn);
+    } else {
+        host.mouse_up(btn);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_mouse_wheel(handle: *mut c_void, delta_y: i32) {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
+        return;
+    };
+    host.mouse_wheel(delta_y);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_cancel_touch(handle: *mut c_void) {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
+        return;
+    };
+    host.cancel_touch();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_copy_scene_title(
+    handle: *mut c_void,
+    buf: *mut c_char,
+    cap: usize,
+) -> usize {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_ref() }) else {
+        return 0;
+    };
+    let title = host.current_scene_title().trim();
+    if buf.is_null() || cap == 0 {
+        return title.len();
+    }
+    let max_bytes = cap.saturating_sub(1);
+    let mut len = title.len().min(max_bytes);
+    while len > 0 && !title.is_char_boundary(len) {
+        len -= 1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(title.as_ptr(), buf as *mut u8, len);
+        *buf.add(len) = 0;
+    }
+    len
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_ios_text_input(handle: *mut c_void, text_utf8: *const c_char) {
     let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
         return;

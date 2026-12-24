@@ -43,6 +43,31 @@ private func siglus_ios_destroy(_ handle: UnsafeMutableRawPointer?) -> Void
 @_silgen_name("siglus_ios_touch")
 private func siglus_ios_touch(_ handle: UnsafeMutableRawPointer?, _ phase: Int32, _ xPoints: Double, _ yPoints: Double) -> Void
 
+@_silgen_name("siglus_ios_cancel_touch")
+private func siglus_ios_cancel_touch(_ handle: UnsafeMutableRawPointer?) -> Void
+
+@_silgen_name("siglus_ios_mouse_move")
+private func siglus_ios_mouse_move(_ handle: UnsafeMutableRawPointer?, _ xPoints: Double, _ yPoints: Double) -> Void
+
+@_silgen_name("siglus_ios_mouse_button")
+private func siglus_ios_mouse_button(_ handle: UnsafeMutableRawPointer?, _ button: Int32, _ pressed: Int32) -> Void
+
+@_silgen_name("siglus_ios_mouse_wheel")
+private func siglus_ios_mouse_wheel(_ handle: UnsafeMutableRawPointer?, _ deltaY: Int32) -> Void
+
+@_silgen_name("siglus_ios_copy_scene_title")
+private func siglus_ios_copy_scene_title(
+    _ handle: UnsafeMutableRawPointer?,
+    _ buf: UnsafeMutablePointer<CChar>?,
+    _ cap: Int
+) -> Int
+
+@_silgen_name("siglus_ios_key_down")
+private func siglus_ios_key_down(_ handle: UnsafeMutableRawPointer?, _ keyCode: Int32) -> Void
+
+@_silgen_name("siglus_ios_key_up")
+private func siglus_ios_key_up(_ handle: UnsafeMutableRawPointer?, _ keyCode: Int32) -> Void
+
 typealias SiglusMessageboxCallback = @convention(c) (
     UnsafeMutableRawPointer?,
     UInt64,
@@ -90,25 +115,57 @@ func siglus_ios_messagebox_callback(
 
 // MARK: - Metal-backed UIView for wgpu
 
-final class SiglusMetalView: UIView {
+final class SiglusMetalView: UIView, UIGestureRecognizerDelegate {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
-    // phase: 0 began, 1 moved, 2 ended, 3 cancelled
+    // phase: 0 began, 1 moved, 2 ended
     var onTouch: ((Int32, Double, Double) -> Void)?
+    var onTouchCancel: (() -> Void)?
+    var onTwoFingerTap: (() -> Void)?
+    var onWheel: ((Int32) -> Void)?
+    var onHover: ((Double, Double) -> Void)?
+
+    private var activeTouch: UITouch?
+    private var pendingTouchStartPoint: CGPoint = .zero
+    private var hasDispatchedTouchDown = false
+    private var pendingDownWorkItem: DispatchWorkItem?
+    private var scrollAccumY: CGFloat = 0.0
+
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isOpaque = true
-        backgroundColor = .black
-        isUserInteractionEnabled = true
-        isMultipleTouchEnabled = false
+        commonInit()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
         isOpaque = true
         backgroundColor = .black
         isUserInteractionEnabled = true
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
+
+        // 2-finger tap -> Right-click (in-game menu / cancel / hide text box)
+        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
+        twoFingerTap.numberOfTouchesRequired = 2
+        twoFingerTap.cancelsTouchesInView = true
+        twoFingerTap.delegate = self
+        addGestureRecognizer(twoFingerTap)
+
+        // 2-finger vertical pan -> Mouse wheel up/down (Backlog / advance / Record scroll)
+        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.cancelsTouchesInView = true
+        twoFingerPan.delegate = self
+        addGestureRecognizer(twoFingerPan)
+
+        // iPadOS Trackpad / Mouse hover pointer support
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.delegate = self
+        addGestureRecognizer(hover)
     }
 
     func configureScale(_ scale: CGFloat) {
@@ -124,22 +181,233 @@ final class SiglusMetalView: UIView {
         }
     }
 
-    private func send(_ phase: Int32, _ touches: Set<UITouch>) {
-        guard let t = touches.first else { return }
-        let p = t.location(in: self) // points
-        onTouch?(phase, Double(p.x), Double(p.y))
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Ignore touches that land on overlaid title/control bars.
+        return touch.view === self
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send(0, touches) }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send(1, touches) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send(2, touches) }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { send(3, touches) }
+    private func dispatchPendingTouchDownIfNeeded(at point: CGPoint) {
+        pendingDownWorkItem?.cancel()
+        pendingDownWorkItem = nil
+        guard !hasDispatchedTouchDown else { return }
+        hasDispatchedTouchDown = true
+        onTouch?(0, Double(point.x), Double(point.y))
+    }
+
+    func cancelActiveTouch() {
+        pendingDownWorkItem?.cancel()
+        pendingDownWorkItem = nil
+        let wasDown = hasDispatchedTouchDown
+        activeTouch = nil
+        hasDispatchedTouchDown = false
+        if wasDown {
+            onTouchCancel?()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Defer to 2-finger gesture recognizers whenever multiple touches are present.
+        if (event?.allTouches?.count ?? touches.count) > 1 {
+            cancelActiveTouch()
+            return
+        }
+        guard activeTouch == nil, let touch = touches.first else { return }
+        let pt = touch.location(in: self)
+        activeTouch = touch
+        pendingTouchStartPoint = pt
+        hasDispatchedTouchDown = false
+
+        // Brief grace window prevents a stray left-click when two fingers land slightly staggered.
+        let work = DispatchWorkItem { [weak self, weak touch] in
+            guard let self, let touch, self.activeTouch === touch else { return }
+            self.dispatchPendingTouchDownIfNeeded(at: self.pendingTouchStartPoint)
+        }
+        pendingDownWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if (event?.allTouches?.count ?? touches.count) > 1 {
+            cancelActiveTouch()
+            return
+        }
+        guard let active = activeTouch, touches.contains(active) else { return }
+        let pt = active.location(in: self)
+        if !hasDispatchedTouchDown {
+            if hypot(pt.x - pendingTouchStartPoint.x, pt.y - pendingTouchStartPoint.y) > 8.0 {
+                dispatchPendingTouchDownIfNeeded(at: pendingTouchStartPoint)
+            }
+        }
+        if hasDispatchedTouchDown {
+            onTouch?(1, Double(pt.x), Double(pt.y))
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let active = activeTouch, touches.contains(active) else { return }
+        let pt = active.location(in: self)
+        pendingDownWorkItem?.cancel()
+        pendingDownWorkItem = nil
+        if !hasDispatchedTouchDown {
+            onTouch?(0, Double(pt.x), Double(pt.y))
+        }
+        onTouch?(2, Double(pt.x), Double(pt.y))
+        activeTouch = nil
+        hasDispatchedTouchDown = false
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let active = activeTouch, touches.contains(active) {
+            cancelActiveTouch()
+        }
+    }
+
+    @objc private func handleTwoFingerTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        cancelActiveTouch()
+        onTwoFingerTap?()
+    }
+
+    @objc private func handleTwoFingerPan(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            cancelActiveTouch()
+            scrollAccumY = 0.0
+        case .changed:
+            let translation = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            scrollAccumY += translation.y
+            let step: CGFloat = 34.0
+            while abs(scrollAccumY) >= step {
+                if scrollAccumY > 0 {
+                    onWheel?(120)
+                    scrollAccumY -= step
+                } else {
+                    onWheel?(-120)
+                    scrollAccumY += step
+                }
+            }
+        default:
+            scrollAccumY = 0.0
+        }
+    }
+
+    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        guard gesture.state == .began || gesture.state == .changed else { return }
+        let p = gesture.location(in: self)
+        onHover?(Double(p.x), Double(p.y))
+    }
+}
+
+// MARK: - Bottom virtual control bar (iPad / touch convenience)
+
+private final class VirtualControlButton: UIButton {
+    private let onPress: () -> Void
+    private let onRelease: (() -> Void)?
+    private let repeatInterval: TimeInterval?
+
+    private var isButtonPressed = false
+    private var repeatDelayTimer: Timer?
+    private var repeatTimer: Timer?
+
+    private let normalBg = UIColor(white: 0.16, alpha: 0.88)
+    private let pressedBg = UIColor(white: 0.34, alpha: 0.96)
+
+    init(
+        title: String,
+        minWidth: CGFloat = 68,
+        repeatInterval: TimeInterval? = nil,
+        onPress: @escaping () -> Void,
+        onRelease: (() -> Void)? = nil
+    ) {
+        self.onPress = onPress
+        self.onRelease = onRelease
+        self.repeatInterval = repeatInterval
+        super.init(frame: .zero)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        setTitle(title, for: .normal)
+        setTitleColor(.white, for: .normal)
+        titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        backgroundColor = normalBg
+        layer.cornerRadius = 9
+        layer.borderWidth = 1
+        layer.borderColor = UIColor(white: 1.0, alpha: 0.22).cgColor
+        isExclusiveTouch = false
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 38),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth),
+        ])
+
+        addTarget(self, action: #selector(handleTouchDown), for: .touchDown)
+        addTarget(
+            self,
+            action: #selector(handleTouchEnd),
+            for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit]
+        )
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        cancelTimers()
+    }
+
+    func forceRelease() {
+        cancelTimers()
+        if isButtonPressed {
+            isButtonPressed = false
+            backgroundColor = normalBg
+            onRelease?()
+        }
+    }
+
+    private func cancelTimers() {
+        repeatDelayTimer?.invalidate()
+        repeatDelayTimer = nil
+        repeatTimer?.invalidate()
+        repeatTimer = nil
+    }
+
+    @objc private func handleTouchDown() {
+        if isButtonPressed { return }
+        isButtonPressed = true
+        backgroundColor = pressedBg
+        onPress()
+
+        if let interval = repeatInterval {
+            cancelTimers()
+            repeatDelayTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+                guard let self, self.isButtonPressed else { return }
+                self.onPress()
+                self.repeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+                    guard let self, self.isButtonPressed else { return }
+                    self.onPress()
+                }
+            }
+        }
+    }
+
+    @objc private func handleTouchEnd() {
+        forceRelease()
+    }
+}
+
+private final class TouchBlockingBarView: UIView {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
 
 // MARK: - UIViewController that owns the engine + CADisplayLink
 
 final class SiglusPlayerViewController: UIViewController {
     private let gameRoot: String
+    private let gameTitle: String
     private let onExit: () -> Void
 
     private var metalView: SiglusMetalView { view as! SiglusMetalView }
@@ -154,8 +422,21 @@ final class SiglusPlayerViewController: UIViewController {
     private var viewportPx: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 1, 1)
     private var viewportPoints: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
 
-    init(gameRoot: String, onExit: @escaping () -> Void) {
+    private let titleBarHeight: CGFloat = 28
+    private let titleBar = TouchBlockingBarView()
+    private let titleLabel = UILabel()
+    private var titleBuf = [CChar](repeating: 0, count: 512)
+    private var lastSceneTitleBytes: [CChar] = []
+
+    private var controlsVisible = true
+    private let controlBarHeight: CGFloat = 50
+    private let controlBar = TouchBlockingBarView()
+    private let showControlsButton = UIButton(type: .system)
+    private var virtualButtons: [VirtualControlButton] = []
+
+    init(gameRoot: String, gameTitle: String, onExit: @escaping () -> Void) {
         self.gameRoot = gameRoot
+        self.gameTitle = gameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         self.onExit = onExit
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
@@ -179,6 +460,270 @@ final class SiglusPlayerViewController: UIViewController {
             let gamePoint = self.mapPointToGame(x: x, y: y)
             siglus_ios_touch(h, phase, gamePoint.x, gamePoint.y)
         }
+
+        metalView.onTouchCancel = { [weak self] in
+            guard let self, let h = self.handle else { return }
+            siglus_ios_cancel_touch(h)
+        }
+
+        metalView.onTwoFingerTap = { [weak self] in
+            guard let self else { return }
+            self.sendVirtualMouseButton(1, pressed: true)
+            self.sendVirtualMouseButton(1, pressed: false)
+        }
+
+        metalView.onWheel = { [weak self] deltaY in
+            self?.sendVirtualWheel(deltaY)
+        }
+
+        metalView.onHover = { [weak self] x, y in
+            guard let self, let h = self.handle else { return }
+            let gamePoint = self.mapPointToGame(x: x, y: y)
+            siglus_ios_mouse_move(h, gamePoint.x, gamePoint.y)
+        }
+
+        setupTitleBar()
+        setupVirtualControlBar()
+    }
+
+    private func setupTitleBar() {
+        titleBar.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.backgroundColor = UIColor(white: 0.07, alpha: 0.94)
+        titleBar.isHidden = true
+
+        let separator = UIView()
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        separator.backgroundColor = UIColor(white: 1.0, alpha: 0.14)
+        titleBar.addSubview(separator)
+
+        let iconView = UIImageView(image: UIImage(systemName: "macwindow"))
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.tintColor = UIColor(white: 0.62, alpha: 1.0)
+        iconView.contentMode = .scaleAspectFit
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = UIFont.systemFont(ofSize: 13, weight: .medium)
+        titleLabel.textColor = UIColor(white: 0.92, alpha: 1.0)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.text = formattedWindowTitle(scene: "")
+
+        let row = UIStackView(arrangedSubviews: [iconView, titleLabel])
+        row.axis = .horizontal
+        row.spacing = 6
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(row)
+
+        view.addSubview(titleBar)
+
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            titleBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            titleBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            titleBar.topAnchor.constraint(equalTo: view.topAnchor),
+            titleBar.bottomAnchor.constraint(equalTo: guide.topAnchor, constant: titleBarHeight),
+
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+
+            row.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -14),
+            row.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor, constant: -5),
+
+            separator.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor),
+            separator.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 0.5),
+        ])
+    }
+
+    private func formattedWindowTitle(scene: String) -> String {
+        let base = gameTitle.isEmpty ? "Siglus" : gameTitle
+        let trimmed = scene.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == base {
+            return base
+        }
+        return "\(base) - \(trimmed)"
+    }
+
+    private func refreshWindowTitleIfNeeded() {
+        guard let h = handle else { return }
+        let n = siglus_ios_copy_scene_title(h, &titleBuf, titleBuf.count)
+        let slice = titleBuf.prefix(n)
+        if slice.elementsEqual(lastSceneTitleBytes) {
+            return
+        }
+        lastSceneTitleBytes = Array(slice)
+        let scene = String(cString: titleBuf)
+        titleLabel.text = formattedWindowTitle(scene: scene)
+    }
+
+    private func sendVirtualMouseButton(_ button: Int32, pressed: Bool) {
+        guard let h = handle else { return }
+        if pressed {
+            // Move pointer off-screen so virtual clicks do not re-trigger the last tapped UI button.
+            siglus_ios_mouse_move(h, -1, -1)
+        }
+        siglus_ios_mouse_button(h, button, pressed ? 1 : 0)
+    }
+
+    private func sendVirtualKey(_ keyCode: Int32, pressed: Bool) {
+        guard let h = handle else { return }
+        if pressed {
+            siglus_ios_key_down(h, keyCode)
+        } else {
+            siglus_ios_key_up(h, keyCode)
+        }
+    }
+
+    private func sendVirtualWheel(_ deltaY: Int32) {
+        guard let h = handle else { return }
+        siglus_ios_mouse_wheel(h, deltaY)
+    }
+
+    private func setupVirtualControlBar() {
+        controlBar.translatesAutoresizingMaskIntoConstraints = false
+        controlBar.backgroundColor = UIColor(white: 0.05, alpha: 0.72)
+
+        let escBtn = VirtualControlButton(
+            title: "Esc",
+            minWidth: 62,
+            onPress: { [weak self] in self?.sendVirtualKey(0x1B, pressed: true) },
+            onRelease: { [weak self] in self?.sendVirtualKey(0x1B, pressed: false) }
+        )
+        let ctrlBtn = VirtualControlButton(
+            title: "Ctrl",
+            minWidth: 62,
+            onPress: { [weak self] in self?.sendVirtualKey(0x11, pressed: true) },
+            onRelease: { [weak self] in self?.sendVirtualKey(0x11, pressed: false) }
+        )
+        let wheelUpBtn = VirtualControlButton(
+            title: "滚轮 ↑",
+            minWidth: 74,
+            repeatInterval: 0.11,
+            onPress: { [weak self] in self?.sendVirtualWheel(120) }
+        )
+        let wheelDownBtn = VirtualControlButton(
+            title: "滚轮 ↓",
+            minWidth: 74,
+            repeatInterval: 0.11,
+            onPress: { [weak self] in self?.sendVirtualWheel(-120) }
+        )
+
+        let enterBtn = VirtualControlButton(
+            title: "Enter",
+            minWidth: 70,
+            onPress: { [weak self] in self?.sendVirtualKey(0x0D, pressed: true) },
+            onRelease: { [weak self] in self?.sendVirtualKey(0x0D, pressed: false) }
+        )
+        let leftClickBtn = VirtualControlButton(
+            title: "左键",
+            minWidth: 68,
+            onPress: { [weak self] in self?.sendVirtualMouseButton(0, pressed: true) },
+            onRelease: { [weak self] in self?.sendVirtualMouseButton(0, pressed: false) }
+        )
+        let rightClickBtn = VirtualControlButton(
+            title: "右键",
+            minWidth: 68,
+            onPress: { [weak self] in self?.sendVirtualMouseButton(1, pressed: true) },
+            onRelease: { [weak self] in self?.sendVirtualMouseButton(1, pressed: false) }
+        )
+
+        virtualButtons = [escBtn, ctrlBtn, wheelUpBtn, wheelDownBtn, enterBtn, leftClickBtn, rightClickBtn]
+
+        let hideBtn = UIButton(type: .system)
+        hideBtn.translatesAutoresizingMaskIntoConstraints = false
+        hideBtn.setImage(UIImage(systemName: "chevron.down"), for: .normal)
+        hideBtn.tintColor = UIColor(white: 0.85, alpha: 1.0)
+        hideBtn.backgroundColor = UIColor(white: 0.16, alpha: 0.88)
+        hideBtn.layer.cornerRadius = 9
+        hideBtn.layer.borderWidth = 1
+        hideBtn.layer.borderColor = UIColor(white: 1.0, alpha: 0.22).cgColor
+        hideBtn.addTarget(self, action: #selector(toggleControlsVisibility), for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            hideBtn.widthAnchor.constraint(equalToConstant: 38),
+            hideBtn.heightAnchor.constraint(equalToConstant: 38),
+        ])
+
+        let leftStack = UIStackView(arrangedSubviews: [escBtn, ctrlBtn, wheelUpBtn, wheelDownBtn])
+        leftStack.axis = .horizontal
+        leftStack.spacing = 8
+        leftStack.alignment = .center
+        leftStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let rightStack = UIStackView(arrangedSubviews: [enterBtn, leftClickBtn, rightClickBtn, hideBtn])
+        rightStack.axis = .horizontal
+        rightStack.spacing = 8
+        rightStack.alignment = .center
+        rightStack.translatesAutoresizingMaskIntoConstraints = false
+
+        controlBar.addSubview(leftStack)
+        controlBar.addSubview(rightStack)
+        view.addSubview(controlBar)
+
+        showControlsButton.translatesAutoresizingMaskIntoConstraints = false
+        showControlsButton.setImage(UIImage(systemName: "chevron.up"), for: .normal)
+        showControlsButton.tintColor = UIColor(white: 0.9, alpha: 0.85)
+        showControlsButton.backgroundColor = UIColor(white: 0.12, alpha: 0.72)
+        showControlsButton.layer.cornerRadius = 15
+        showControlsButton.layer.borderWidth = 1
+        showControlsButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
+        showControlsButton.addTarget(self, action: #selector(toggleControlsVisibility), for: .touchUpInside)
+        showControlsButton.isHidden = true
+        view.addSubview(showControlsButton)
+
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            controlBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            controlBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            controlBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            controlBar.topAnchor.constraint(equalTo: guide.bottomAnchor, constant: -controlBarHeight),
+
+            leftStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
+            leftStack.topAnchor.constraint(equalTo: controlBar.topAnchor, constant: 4),
+
+            rightStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+            rightStack.topAnchor.constraint(equalTo: controlBar.topAnchor, constant: 4),
+
+            showControlsButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -10),
+            showControlsButton.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -8),
+            showControlsButton.widthAnchor.constraint(equalToConstant: 36),
+            showControlsButton.heightAnchor.constraint(equalToConstant: 30),
+        ])
+    }
+
+    @objc private func toggleControlsVisibility() {
+        releaseAllVirtualButtons()
+        controlsVisible.toggle()
+        controlBar.isHidden = !controlsVisible
+        showControlsButton.isHidden = controlsVisible
+        applyViewportForCurrentLayout(reason: controlsVisible ? "controls_show" : "controls_hide")
+    }
+
+    private func releaseAllVirtualButtons() {
+        for btn in virtualButtons {
+            btn.forceRelease()
+        }
+    }
+
+    private func reservedBottomPoints() -> CGFloat {
+        guard controlsVisible else { return 0 }
+        return controlBarHeight + view.safeAreaInsets.bottom
+    }
+
+    private func applyViewportForCurrentLayout(reason: String) {
+        let sizePoints = view.bounds.size
+        if sizePoints.width <= 0 || sizePoints.height <= 0 { return }
+        let screen = view.window?.screen ?? UIScreen.main
+        let scale = screen.scale
+        let wPx = UInt32(max(1.0, (sizePoints.width * scale).rounded(.toNearestOrAwayFromZero)))
+        let hPx = UInt32(max(1.0, (sizePoints.height * scale).rounded(.toNearestOrAwayFromZero)))
+        recomputeViewport(wPx: wPx, hPx: hPx, scale: scale, reason: reason)
+        if let h = handle {
+            lastDrawableSizePx = (wPx, hPx)
+            lastScale = scale
+            siglus_ios_resize_viewport(h, wPx, hPx, viewportPx.0, viewportPx.1, viewportPx.2, viewportPx.3)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -194,17 +739,27 @@ final class SiglusPlayerViewController: UIViewController {
         let wPx = UInt32(max(1.0, (sizePoints.width * scale).rounded(.toNearestOrAwayFromZero)))
         let hPx = UInt32(max(1.0, (sizePoints.height * scale).rounded(.toNearestOrAwayFromZero)))
         metalView.configureDrawableSize(CGSize(width: CGFloat(wPx), height: CGFloat(hPx)))
+        let prevViewport = viewportPx
         recomputeViewport(wPx: wPx, hPx: hPx, scale: scale, reason: "layout")
 
         if handle == nil {
             createEngineIfNeeded(wPx: wPx, hPx: hPx, scale: scale)
         } else {
-            if wPx != lastDrawableSizePx.0 || hPx != lastDrawableSizePx.1 || scale != lastScale {
+            if wPx != lastDrawableSizePx.0
+                || hPx != lastDrawableSizePx.1
+                || scale != lastScale
+                || prevViewport != viewportPx
+            {
                 lastDrawableSizePx = (wPx, hPx)
                 lastScale = scale
                 siglus_ios_resize_viewport(handle, wPx, hPx, viewportPx.0, viewportPx.1, viewportPx.2, viewportPx.3)
             }
         }
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        applyViewportForCurrentLayout(reason: "safe_area")
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -222,6 +777,8 @@ final class SiglusPlayerViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        metalView.cancelActiveTouch()
+        releaseAllVirtualButtons()
         stopDisplayLink()
     }
 
@@ -268,7 +825,23 @@ final class SiglusPlayerViewController: UIViewController {
         let vw = UInt32(max(1.0, min(sw, (lw * fit).rounded())))
         let vh = UInt32(max(1.0, min(sh, (lh * fit).rounded())))
         let vx = (max(1, wPx) - vw) / 2
-        let vy = (max(1, hPx) - vh) / 2
+        let verticalSlack = hPx > vh ? (hPx - vh) : 0
+        let topBarTotalPt = titleBarHeight + view.safeAreaInsets.top
+        let topBarPx = UInt32(max(0.0, (Double(topBarTotalPt) * scale).rounded()))
+        let showTitleBar = verticalSlack >= topBarPx
+        titleBar.isHidden = !showTitleBar
+        let reservedTopPx: UInt32 = showTitleBar ? topBarPx : 0
+        let reservedBottomPx: UInt32 = controlsVisible
+            ? UInt32(max(0.0, (Double(reservedBottomPoints()) * scale).rounded()))
+            : 0
+        let vy: UInt32
+        if verticalSlack >= reservedTopPx + reservedBottomPx {
+            vy = reservedTopPx + (verticalSlack - reservedTopPx - reservedBottomPx) / 2
+        } else if verticalSlack >= reservedTopPx {
+            vy = reservedTopPx
+        } else {
+            vy = verticalSlack / 2
+        }
         viewportPx = (vx, vy, vw, vh)
         viewportPoints = CGRect(
             x: CGFloat(Double(vx) / max(scale, 1.0)),
@@ -330,7 +903,9 @@ final class SiglusPlayerViewController: UIViewController {
         let dtMs = UInt32((clamped * 1000.0).rounded(.toNearestOrAwayFromZero))
 
         let status = siglus_ios_step(handle, dtMs)
-        if status == 1 {
+        if status == 0 {
+            refreshWindowTitleIfNeeded()
+        } else if status == 1 {
             print("[SIGLUS_IOS_STATUS] swift engine requested exit; returning to launcher")
             onExit()
         } else if status != 0 {
@@ -402,10 +977,11 @@ final class SiglusPlayerViewController: UIViewController {
 
 struct SiglusPlayerContainer: UIViewControllerRepresentable {
     let gameRoot: String
+    let gameTitle: String
     let onExit: () -> Void
 
     func makeUIViewController(context: Context) -> SiglusPlayerViewController {
-        SiglusPlayerViewController(gameRoot: gameRoot, onExit: onExit)
+        SiglusPlayerViewController(gameRoot: gameRoot, gameTitle: gameTitle, onExit: onExit)
     }
 
     func updateUIViewController(_ uiViewController: SiglusPlayerViewController, context: Context) {
@@ -420,6 +996,7 @@ struct SiglusPlayerScreen: View {
     var body: some View {
         SiglusPlayerContainer(
             gameRoot: game.rootPath,
+            gameTitle: game.title,
             onExit: {
                 DispatchQueue.main.async {
                     library.activeGame = nil

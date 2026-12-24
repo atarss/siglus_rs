@@ -485,6 +485,18 @@ impl SiglusHost {
         }
     }
 
+    pub fn cancel_touch(&mut self) {
+        if self.native_messagebox_pending() {
+            return;
+        }
+        self.vm.ctx.cancel_mouse_button(VmMouseButton::Left);
+        self.script_needs_pump = true;
+    }
+
+    pub fn current_scene_title(&self) -> &str {
+        self.vm.ctx.globals.syscom.current_save_scene_title.as_str()
+    }
+
     pub fn key_down(&mut self, key: VmKey) {
         if self.native_messagebox_pending() {
             return;
