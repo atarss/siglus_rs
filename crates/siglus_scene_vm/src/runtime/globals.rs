@@ -3694,6 +3694,10 @@ impl ObjectButtonState {
         Some(self.group_no as usize)
     }
 
+    pub fn is_selected(&self) -> bool {
+        self.enabled && self.state == 3
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.enabled && self.state == 4
     }
