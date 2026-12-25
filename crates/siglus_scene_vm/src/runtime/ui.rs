@@ -3235,6 +3235,10 @@ impl UiRuntime {
         self.mwnd.name.text.as_deref()
     }
 
+    pub fn is_mwnd_visible(&self) -> bool {
+        self.mwnd.anim.visible || self.mwnd.anim.target_visible
+    }
+
     pub fn auto_advance_due(
         &self,
         script: &ScriptRuntimeState,

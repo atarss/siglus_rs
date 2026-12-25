@@ -525,6 +525,103 @@ impl SiglusHost {
         self.vm.ctx.globals.syscom.current_save_scene_title.as_str()
     }
 
+    fn current_dialogue_visible_raw(&self) -> (bool, &str, &str) {
+        let hidden = self.vm.ctx.globals.script.mwnd_disp_off_flag
+            || self.vm.ctx.globals.syscom.hide_mwnd.onoff
+            || self.vm.ctx.globals.syscom.msg_back_open;
+        let visible = !hidden && self.vm.ctx.ui.is_mwnd_visible();
+        let speaker = self.vm.ctx.ui.name_text().unwrap_or("");
+        let text = self.vm.ctx.ui.message_text().unwrap_or("");
+        (visible && !text.trim().is_empty(), speaker, text)
+    }
+
+    /// Cheap allocation-free fingerprint of the currently visible dialogue box
+    /// so platform UIs can poll at 60 Hz without allocating unless text changes.
+    pub fn dialogue_snapshot_fingerprint(&self) -> u64 {
+        let (visible, speaker, text) = self.current_dialogue_visible_raw();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut hash, &[u8::from(visible)]);
+        if visible {
+            mix(&mut hash, &[0xff]);
+            mix(&mut hash, speaker.as_bytes());
+            mix(&mut hash, &[0xfe]);
+            mix(&mut hash, text.as_bytes());
+        }
+        hash
+    }
+
+    /// Returns a UTF-8 JSON snapshot of the active dialogue line and up to
+    /// `max_context` preceding backlog entries for offline translation overlays.
+    pub fn current_dialogue_json(&self, max_context: usize) -> String {
+        let (visible, raw_speaker, raw_text) = self.current_dialogue_visible_raw();
+        let speaker = sanitize_dialogue_text(raw_speaker);
+        let text = sanitize_dialogue_text(raw_text);
+        let visible = visible && !text.is_empty();
+
+        let mut context: Vec<(String, String)> = Vec::new();
+        if visible && max_context > 0 {
+            let form_id = self.vm.ctx.ids.form_global_msgbk;
+            if let Some(msgbk) = (form_id != 0)
+                .then(|| self.vm.ctx.globals.msgbk_forms.get(&form_id))
+                .flatten()
+            {
+                let mut entries: Vec<(String, String)> = Vec::new();
+                for idx in msgbk.ordered_history_indices() {
+                    let Some(entry) = msgbk.history.get(idx) else {
+                        continue;
+                    };
+                    if entry.pct_flag {
+                        continue;
+                    }
+                    let line_text = sanitize_dialogue_text(&entry.msg_str);
+                    if line_text.is_empty() {
+                        continue;
+                    }
+                    let line_speaker = if !entry.disp_name.trim().is_empty() {
+                        sanitize_dialogue_text(&entry.disp_name)
+                    } else {
+                        sanitize_dialogue_text(&entry.original_name)
+                    };
+                    entries.push((line_speaker, line_text));
+                }
+                if let Some((_, last_text)) = entries.last()
+                    && *last_text == text
+                {
+                    entries.pop();
+                }
+                let start = entries.len().saturating_sub(max_context);
+                context.extend(entries.drain(start..));
+            }
+        }
+
+        let mut out = String::with_capacity(128 + text.len() + context.len() * 64);
+        out.push_str("{\"visible\":");
+        out.push_str(if visible { "true" } else { "false" });
+        out.push_str(",\"speaker\":");
+        push_json_string(&mut out, &speaker);
+        out.push_str(",\"text\":");
+        push_json_string(&mut out, &text);
+        out.push_str(",\"context\":[");
+        for (i, (ctx_speaker, ctx_text)) in context.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"speaker\":");
+            push_json_string(&mut out, ctx_speaker);
+            out.push_str(",\"text\":");
+            push_json_string(&mut out, ctx_text);
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+
     pub fn key_down(&mut self, key: VmKey) {
         if self.native_messagebox_pending() {
             return;
@@ -2000,9 +2097,95 @@ pub fn default_frame_interval_ms(dt_ms: u32) -> u32 {
     if dt_ms == 0 { FRAME_INTERVAL_MS } else { dt_ms }
 }
 
+/// Normalizes Siglus dialogue text for external display/translation:
+/// converts internal line breaks (`\u{0007}`, `\r`) and unwraps mid-sentence
+/// visual line wraps while keeping distinct quoted paragraphs separated.
+pub(crate) fn sanitize_dialogue_text(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '\n' | '\r' | '\u{0007}' => {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+                cur.clear();
+            }
+            '\t' => cur.push(' '),
+            c if (c as u32) < 0x20 => {}
+            c => cur.push(c),
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        lines.push(trimmed.to_string());
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            let prev = &lines[idx - 1];
+            let prev_last = prev.chars().last();
+            let next_first = line.chars().next();
+            if matches!(prev_last, Some('」' | '』')) && matches!(next_first, Some('「' | '『'))
+            {
+                out.push('\n');
+            } else if prev_last.is_some_and(|c| c.is_ascii_alphanumeric())
+                && next_first.is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                out.push(' ');
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 #[cfg(test)]
 mod proc_poll_tests {
     use super::*;
+
+    #[test]
+    fn sanitize_dialogue_text_unwraps_siglus_visual_breaks() {
+        assert_eq!(
+            sanitize_dialogue_text("「今日もいい天気だ\u{0007}ね、春人くん」"),
+            "「今日もいい天気だね、春人くん」"
+        );
+        assert_eq!(
+            sanitize_dialogue_text("「おはよう」\n「おはよう」"),
+            "「おはよう」\n「おはよう」"
+        );
+        assert_eq!(sanitize_dialogue_text("Hello\nWorld"), "Hello World");
+    }
+
+    #[test]
+    fn push_json_string_escapes_quotes_and_newlines() {
+        let mut s = String::new();
+        push_json_string(&mut s, "a\"b\\c\nd");
+        assert_eq!(s, "\"a\\\"b\\\\c\\nd\"");
+    }
 
     #[test]
     fn host_proc_stack_polls_game_end_wipe_and_time_wait_without_input() {
