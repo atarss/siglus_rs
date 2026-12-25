@@ -370,6 +370,39 @@ pub unsafe extern "C" fn siglus_ios_copy_scene_title(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_dialogue_fingerprint(handle: *mut c_void) -> u64 {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_ref() }) else {
+        return 0;
+    };
+    host.dialogue_snapshot_fingerprint()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_copy_dialogue_json(
+    handle: *mut c_void,
+    buf: *mut c_char,
+    cap: usize,
+) -> usize {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_ref() }) else {
+        return 0;
+    };
+    let json = host.current_dialogue_json(5);
+    if buf.is_null() || cap == 0 {
+        return json.len();
+    }
+    let max_bytes = cap.saturating_sub(1);
+    let mut len = json.len().min(max_bytes);
+    while len > 0 && !json.is_char_boundary(len) {
+        len -= 1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(json.as_ptr(), buf as *mut u8, len);
+        *buf.add(len) = 0;
+    }
+    len
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_ios_text_input(handle: *mut c_void, text_utf8: *const c_char) {
     let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
         return;

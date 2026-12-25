@@ -62,6 +62,16 @@ private func siglus_ios_copy_scene_title(
     _ cap: Int
 ) -> Int
 
+@_silgen_name("siglus_ios_dialogue_fingerprint")
+private func siglus_ios_dialogue_fingerprint(_ handle: UnsafeMutableRawPointer?) -> UInt64
+
+@_silgen_name("siglus_ios_copy_dialogue_json")
+private func siglus_ios_copy_dialogue_json(
+    _ handle: UnsafeMutableRawPointer?,
+    _ buf: UnsafeMutablePointer<CChar>?,
+    _ cap: Int
+) -> Int
+
 @_silgen_name("siglus_ios_key_down")
 private func siglus_ios_key_down(_ handle: UnsafeMutableRawPointer?, _ keyCode: Int32) -> Void
 
@@ -408,6 +418,7 @@ private final class TouchBlockingBarView: UIView {
 final class SiglusPlayerViewController: UIViewController {
     private let gameRoot: String
     private let gameTitle: String
+    private let translator: DialogueTranslator
     private let onExit: () -> Void
 
     private var metalView: SiglusMetalView { view as! SiglusMetalView }
@@ -425,8 +436,19 @@ final class SiglusPlayerViewController: UIViewController {
     private let titleBarHeight: CGFloat = 28
     private let titleBar = TouchBlockingBarView()
     private let titleLabel = UILabel()
+    private let translateModeButton = UIButton(type: .system)
     private var titleBuf = [CChar](repeating: 0, count: 512)
     private var lastSceneTitleBytes: [CChar] = []
+
+    private let subtitleBar = UIView()
+    private let subtitleBackendBadge = UILabel()
+    private let subtitleSpeakerLabel = UILabel()
+    private let subtitleTextLabel = UILabel()
+    private var subtitleBarTopConstraint: NSLayoutConstraint?
+    private var subtitleBarBottomConstraint: NSLayoutConstraint?
+    private var dialogueBuf = [CChar](repeating: 0, count: 8192)
+    private var lastDialogueFingerprint: UInt64 = 0
+    private let dialogueDecoder = JSONDecoder()
 
     private var controlsVisible = true
     private let controlBarHeight: CGFloat = 50
@@ -434,9 +456,15 @@ final class SiglusPlayerViewController: UIViewController {
     private let showControlsButton = UIButton(type: .system)
     private var virtualButtons: [VirtualControlButton] = []
 
-    init(gameRoot: String, gameTitle: String, onExit: @escaping () -> Void) {
+    init(
+        gameRoot: String,
+        gameTitle: String,
+        translator: DialogueTranslator,
+        onExit: @escaping () -> Void
+    ) {
         self.gameRoot = gameRoot
         self.gameTitle = gameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.translator = translator
         self.onExit = onExit
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
@@ -483,7 +511,13 @@ final class SiglusPlayerViewController: UIViewController {
         }
 
         setupTitleBar()
+        setupSubtitleBar()
         setupVirtualControlBar()
+
+        translator.onDisplayStateChange = { [weak self] state in
+            self?.applySubtitleDisplayState(state)
+        }
+        applySubtitleDisplayState(translator.displayState)
     }
 
     private func setupTitleBar() {
@@ -514,6 +548,14 @@ final class SiglusPlayerViewController: UIViewController {
         row.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(row)
 
+        translateModeButton.translatesAutoresizingMaskIntoConstraints = false
+        translateModeButton.titleLabel?.font = UIFont.systemFont(ofSize: 11.5, weight: .semibold)
+        translateModeButton.layer.cornerRadius = 10
+        translateModeButton.layer.borderWidth = 0.8
+        translateModeButton.contentEdgeInsets = UIEdgeInsets(top: 2, left: 9, bottom: 2, right: 9)
+        translateModeButton.addTarget(self, action: #selector(handleTranslateModeTap), for: .touchUpInside)
+        titleBar.addSubview(translateModeButton)
+
         view.addSubview(titleBar)
 
         let guide = view.safeAreaLayoutGuide
@@ -526,8 +568,12 @@ final class SiglusPlayerViewController: UIViewController {
             iconView.widthAnchor.constraint(equalToConstant: 14),
             iconView.heightAnchor.constraint(equalToConstant: 14),
 
+            translateModeButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+            translateModeButton.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            translateModeButton.heightAnchor.constraint(equalToConstant: 21),
+
             row.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -14),
+            row.trailingAnchor.constraint(lessThanOrEqualTo: translateModeButton.leadingAnchor, constant: -10),
             row.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor, constant: -5),
 
             separator.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor),
@@ -535,6 +581,166 @@ final class SiglusPlayerViewController: UIViewController {
             separator.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
             separator.heightAnchor.constraint(equalToConstant: 0.5),
         ])
+    }
+
+    private func setupSubtitleBar() {
+        subtitleBar.translatesAutoresizingMaskIntoConstraints = false
+        subtitleBar.backgroundColor = UIColor(white: 0.04, alpha: 0.92)
+        subtitleBar.isUserInteractionEnabled = false
+        subtitleBar.isHidden = true
+
+        let topSeparator = UIView()
+        topSeparator.translatesAutoresizingMaskIntoConstraints = false
+        topSeparator.backgroundColor = UIColor(white: 1.0, alpha: 0.14)
+        subtitleBar.addSubview(topSeparator)
+
+        subtitleBackendBadge.translatesAutoresizingMaskIntoConstraints = false
+        subtitleBackendBadge.font = UIFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        subtitleBackendBadge.textColor = UIColor(red: 0.56, green: 0.84, blue: 1.0, alpha: 0.95)
+        subtitleBackendBadge.backgroundColor = UIColor(red: 0.14, green: 0.27, blue: 0.38, alpha: 0.85)
+        subtitleBackendBadge.layer.cornerRadius = 4
+        subtitleBackendBadge.layer.masksToBounds = true
+        subtitleBackendBadge.textAlignment = .center
+        subtitleBackendBadge.setContentHuggingPriority(.required, for: .horizontal)
+        subtitleBackendBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        subtitleSpeakerLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleSpeakerLabel.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+        subtitleSpeakerLabel.textColor = UIColor(red: 0.98, green: 0.84, blue: 0.56, alpha: 1.0)
+        subtitleSpeakerLabel.setContentHuggingPriority(.required, for: .horizontal)
+        subtitleSpeakerLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let headerRow = UIStackView(arrangedSubviews: [subtitleBackendBadge, subtitleSpeakerLabel])
+        headerRow.axis = .horizontal
+        headerRow.spacing = 6
+        headerRow.alignment = .center
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        subtitleTextLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleTextLabel.font = UIFont.systemFont(ofSize: 15.5, weight: .regular)
+        subtitleTextLabel.textColor = UIColor(white: 0.95, alpha: 1.0)
+        subtitleTextLabel.numberOfLines = 3
+        subtitleTextLabel.lineBreakMode = .byTruncatingTail
+        subtitleTextLabel.adjustsFontSizeToFitWidth = true
+        subtitleTextLabel.minimumScaleFactor = 0.72
+
+        let contentStack = UIStackView(arrangedSubviews: [headerRow, subtitleTextLabel])
+        contentStack.axis = .vertical
+        contentStack.spacing = 2
+        contentStack.alignment = .leading
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        subtitleBar.addSubview(contentStack)
+
+        view.addSubview(subtitleBar)
+
+        let guide = view.safeAreaLayoutGuide
+        let topConstraint = subtitleBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 600)
+        let bottomConstraint = subtitleBar.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        subtitleBarTopConstraint = topConstraint
+        subtitleBarBottomConstraint = bottomConstraint
+
+        NSLayoutConstraint.activate([
+            subtitleBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            subtitleBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topConstraint,
+            bottomConstraint,
+
+            topSeparator.leadingAnchor.constraint(equalTo: subtitleBar.leadingAnchor),
+            topSeparator.trailingAnchor.constraint(equalTo: subtitleBar.trailingAnchor),
+            topSeparator.topAnchor.constraint(equalTo: subtitleBar.topAnchor),
+            topSeparator.heightAnchor.constraint(equalToConstant: 0.5),
+
+            subtitleBackendBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 30),
+            subtitleBackendBadge.heightAnchor.constraint(equalToConstant: 16),
+
+            contentStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 18),
+            contentStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -56),
+            contentStack.centerYAnchor.constraint(equalTo: subtitleBar.centerYAnchor),
+            contentStack.topAnchor.constraint(greaterThanOrEqualTo: subtitleBar.topAnchor, constant: 4),
+            contentStack.bottomAnchor.constraint(lessThanOrEqualTo: subtitleBar.bottomAnchor, constant: -4),
+        ])
+    }
+
+    @objc private func handleTranslateModeTap() {
+        translator.cycleMode()
+        applyViewportForCurrentLayout(reason: "translate_mode")
+    }
+
+    private func applySubtitleDisplayState(_ state: DialogueSubtitleDisplayState) {
+        translateModeButton.setTitle(translator.buttonTitle, for: .normal)
+        if state.isEnabled {
+            let isAI = state.activeBackend == .appleIntelligence
+            let accent = isAI
+                ? UIColor(red: 0.72, green: 0.68, blue: 1.0, alpha: 1.0)
+                : UIColor(red: 0.52, green: 0.84, blue: 1.0, alpha: 1.0)
+            translateModeButton.setTitleColor(accent, for: .normal)
+            translateModeButton.backgroundColor = accent.withAlphaComponent(0.16)
+            translateModeButton.layer.borderColor = accent.withAlphaComponent(0.55).cgColor
+        } else {
+            translateModeButton.setTitleColor(UIColor(white: 0.72, alpha: 1.0), for: .normal)
+            translateModeButton.backgroundColor = UIColor(white: 0.16, alpha: 0.75)
+            translateModeButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.18).cgColor
+        }
+
+        let showBar = state.isEnabled && (state.isDialogueVisible || !state.statusHint.isEmpty)
+        subtitleBar.isHidden = !showBar
+        guard showBar else { return }
+
+        let badge = state.activeBackend.badgeText
+        subtitleBackendBadge.isHidden = badge.isEmpty
+        subtitleBackendBadge.text = badge.isEmpty ? "" : " \(badge) "
+        if state.activeBackend == .appleIntelligence {
+            subtitleBackendBadge.textColor = UIColor(red: 0.84, green: 0.78, blue: 1.0, alpha: 1.0)
+            subtitleBackendBadge.backgroundColor = UIColor(red: 0.30, green: 0.22, blue: 0.50, alpha: 0.9)
+        } else {
+            subtitleBackendBadge.textColor = UIColor(red: 0.60, green: 0.86, blue: 1.0, alpha: 1.0)
+            subtitleBackendBadge.backgroundColor = UIColor(red: 0.14, green: 0.27, blue: 0.38, alpha: 0.9)
+        }
+
+        subtitleSpeakerLabel.isHidden = state.speaker.isEmpty
+        subtitleSpeakerLabel.text = state.speaker
+
+        if !state.translatedText.isEmpty {
+            subtitleTextLabel.textColor = UIColor(white: 0.95, alpha: 1.0)
+            subtitleTextLabel.text = state.translatedText
+        } else if state.isTranslating {
+            subtitleTextLabel.textColor = UIColor(white: 0.62, alpha: 1.0)
+            subtitleTextLabel.text = "翻译中…"
+        } else if !state.statusHint.isEmpty {
+            subtitleTextLabel.textColor = UIColor(white: 0.70, alpha: 1.0)
+            subtitleTextLabel.text = state.statusHint
+        } else {
+            subtitleTextLabel.text = ""
+        }
+    }
+
+    private func refreshDialogueIfNeeded() {
+        guard let h = handle else { return }
+        let fp = siglus_ios_dialogue_fingerprint(h)
+        if fp == lastDialogueFingerprint {
+            return
+        }
+        lastDialogueFingerprint = fp
+
+        let needed = siglus_ios_copy_dialogue_json(h, nil, 0)
+        if needed == 0 {
+            translator.updateDialogue(.hidden)
+            return
+        }
+        if needed + 1 > dialogueBuf.count {
+            dialogueBuf = [CChar](repeating: 0, count: needed + 256)
+        }
+        let n = siglus_ios_copy_dialogue_json(h, &dialogueBuf, dialogueBuf.count)
+        guard n > 0 else {
+            translator.updateDialogue(.hidden)
+            return
+        }
+        let data = dialogueBuf.withUnsafeBytes { raw in
+            Data(bytes: raw.baseAddress!, count: n)
+        }
+        if let snapshot = try? dialogueDecoder.decode(DialogueSnapshot.self, from: data) {
+            translator.updateDialogue(snapshot)
+        }
     }
 
     private func formattedWindowTitle(scene: String) -> String {
@@ -779,6 +985,7 @@ final class SiglusPlayerViewController: UIViewController {
         super.viewWillDisappear(animated)
         metalView.cancelActiveTouch()
         releaseAllVirtualButtons()
+        translator.cancelAll()
         stopDisplayLink()
     }
 
@@ -835,7 +1042,11 @@ final class SiglusPlayerViewController: UIViewController {
             ? UInt32(max(0.0, (Double(reservedBottomPoints()) * scale).rounded()))
             : 0
         let vy: UInt32
-        if verticalSlack >= reservedTopPx + reservedBottomPx {
+        if translator.mode != .off && verticalSlack >= reservedTopPx {
+            // Anchor the 16:9 canvas right beneath the top title bar so the entire
+            // remaining bottom letterbox area is available for translated subtitles.
+            vy = reservedTopPx
+        } else if verticalSlack >= reservedTopPx + reservedBottomPx {
             vy = reservedTopPx + (verticalSlack - reservedTopPx - reservedBottomPx) / 2
         } else if verticalSlack >= reservedTopPx {
             vy = reservedTopPx
@@ -849,7 +1060,23 @@ final class SiglusPlayerViewController: UIViewController {
             width: CGFloat(Double(vw) / max(scale, 1.0)),
             height: CGFloat(Double(vh) / max(scale, 1.0))
         )
+        updateSubtitleBarLayout()
         logViewport(reason: reason, wPx: wPx, hPx: hPx, scale: scale)
+    }
+
+    private func updateSubtitleBarLayout() {
+        let bottomReserved = controlsVisible ? reservedBottomPoints() : 0
+        let availableBottom = max(0, view.bounds.height - viewportPoints.maxY - bottomReserved)
+        let topY: CGFloat
+        if availableBottom >= 42 {
+            topY = viewportPoints.maxY
+        } else {
+            // If virtual controls consume most of the bottom slack, keep a compact
+            // readable bar anchored just above the control bar.
+            topY = max(0, view.bounds.height - bottomReserved - 56)
+        }
+        subtitleBarTopConstraint?.constant = topY
+        subtitleBarBottomConstraint?.constant = -bottomReserved
     }
 
     private func mapPointToGame(x: Double, y: Double) -> (x: Double, y: Double) {
@@ -905,6 +1132,7 @@ final class SiglusPlayerViewController: UIViewController {
         let status = siglus_ios_step(handle, dtMs)
         if status == 0 {
             refreshWindowTitleIfNeeded()
+            refreshDialogueIfNeeded()
         } else if status == 1 {
             print("[SIGLUS_IOS_STATUS] swift engine requested exit; returning to launcher")
             onExit()
@@ -978,10 +1206,16 @@ final class SiglusPlayerViewController: UIViewController {
 struct SiglusPlayerContainer: UIViewControllerRepresentable {
     let gameRoot: String
     let gameTitle: String
+    let translator: DialogueTranslator
     let onExit: () -> Void
 
     func makeUIViewController(context: Context) -> SiglusPlayerViewController {
-        SiglusPlayerViewController(gameRoot: gameRoot, gameTitle: gameTitle, onExit: onExit)
+        SiglusPlayerViewController(
+            gameRoot: gameRoot,
+            gameTitle: gameTitle,
+            translator: translator,
+            onExit: onExit
+        )
     }
 
     func updateUIViewController(_ uiViewController: SiglusPlayerViewController, context: Context) {
@@ -991,18 +1225,21 @@ struct SiglusPlayerContainer: UIViewControllerRepresentable {
 
 struct SiglusPlayerScreen: View {
     @EnvironmentObject var library: GameLibrary
+    @StateObject private var translator = DialogueTranslator()
     let game: GameEntry
 
     var body: some View {
         SiglusPlayerContainer(
             gameRoot: game.rootPath,
             gameTitle: game.title,
+            translator: translator,
             onExit: {
                 DispatchQueue.main.async {
                     library.activeGame = nil
                 }
             }
         )
+        .attachDialogueTranslationBridge(translator)
         .ignoresSafeArea()
         .statusBarHidden(true)
     }

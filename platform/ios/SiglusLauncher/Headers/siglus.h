@@ -60,6 +60,8 @@ void siglus_ios_mouse_move(void *handle, double x_points, double y_points);
 void siglus_ios_mouse_button(void *handle, int32_t button, int32_t pressed);
 void siglus_ios_mouse_wheel(void *handle, int32_t delta_y);
 size_t siglus_ios_copy_scene_title(void *handle, char *buf, size_t cap);
+uint64_t siglus_ios_dialogue_fingerprint(void *handle);
+size_t siglus_ios_copy_dialogue_json(void *handle, char *buf, size_t cap);
 void siglus_ios_key_down(void *handle, int32_t key_code);
 void siglus_ios_key_up(void *handle, int32_t key_code);
 void siglus_ios_text_input(void *handle, const char *text_utf8);

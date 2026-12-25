@@ -3252,6 +3252,10 @@ impl UiRuntime {
         self.mwnd.name.text.as_deref()
     }
 
+    pub fn is_mwnd_visible(&self) -> bool {
+        self.mwnd.anim.visible || self.mwnd.anim.target_visible
+    }
+
     pub(super) fn update_voice_wait(&mut self, playing: bool) {
         let msg = &mut self.mwnd.msg;
         if msg.waiting && msg.wait_for_voice {
