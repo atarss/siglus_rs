@@ -371,6 +371,10 @@ struct HudMemorySnapshot {
     koe_cache_entries: usize,
     bgm_source_bytes: usize,
     bgm_source_slots: usize,
+    backlog_save_bytes: usize,
+    backlog_save_uncompressed_bytes: usize,
+    backlog_save_entries: usize,
+    backlog_save_compressed_entries: usize,
     hud_readback_bytes: usize,
     hud_preview_bytes: usize,
     renderer_image_textures: usize,
@@ -392,6 +396,7 @@ impl HudMemorySnapshot {
             + self.movie_audio_bytes as u64
             + self.koe_cache_bytes as u64
             + self.bgm_source_bytes as u64
+            + self.backlog_save_bytes as u64
     }
 }
 
@@ -1346,6 +1351,7 @@ impl App {
                     let movie_memory = vm.ctx.movie.debug_memory_stats();
                     let (koe_cache_bytes, koe_cache_entries) = vm.ctx.koe.debug_cache_memory();
                     let (bgm_source_bytes, bgm_source_slots) = vm.ctx.bgm.debug_source_memory();
+                    let backlog_memory = vm.ctx.debug_backlog_save_memory_stats();
                     memory.images_cpu_bytes = vm.ctx.images.resident_bytes();
                     memory.scene_pck_bytes = scene_memory.scene_pck_bytes;
                     memory.scene_streams = scene_memory.cached_scene_streams;
@@ -1359,6 +1365,10 @@ impl App {
                     memory.koe_cache_entries = koe_cache_entries;
                     memory.bgm_source_bytes = bgm_source_bytes;
                     memory.bgm_source_slots = bgm_source_slots;
+                    memory.backlog_save_bytes = backlog_memory.resident_bytes;
+                    memory.backlog_save_uncompressed_bytes = backlog_memory.uncompressed_bytes;
+                    memory.backlog_save_entries = backlog_memory.entries;
+                    memory.backlog_save_compressed_entries = backlog_memory.compressed_entries;
                     (
                         Self::collect_hud_image_origins(vm, &textures),
                         Self::collect_hud_runtime_image_sources(vm),
@@ -1571,6 +1581,18 @@ impl App {
                                             "{} / {} entries",
                                             Self::hud_format_bytes(memory.koe_cache_bytes as u64),
                                             memory.koe_cache_entries,
+                                        ),
+                                    );
+                                    row(
+                                        "Backlog saves",
+                                        format!(
+                                            "{} ({} raw) / {} entries ({} lz4)",
+                                            Self::hud_format_bytes(memory.backlog_save_bytes as u64),
+                                            Self::hud_format_bytes(
+                                                memory.backlog_save_uncompressed_bytes as u64,
+                                            ),
+                                            memory.backlog_save_entries,
+                                            memory.backlog_save_compressed_entries,
                                         ),
                                     );
                                     row(

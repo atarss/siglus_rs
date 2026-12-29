@@ -12447,7 +12447,7 @@ impl<'a> SceneVm<'a> {
                 }
             }
         }
-        self.ctx.backlog_saves.retain(|tid, _| keep.contains(tid));
+        self.ctx.backlog_saves.retain(|tid| keep.contains(tid));
     }
 
     fn materialize_pending_backlog_save(&mut self) {
@@ -12483,10 +12483,10 @@ impl<'a> SceneVm<'a> {
         {
             // std::map::insert keeps the first snapshot for a shared S_tid.
             entry.save_id = snapshot.save_id;
+            let tid = snapshot.save_id;
             self.ctx
                 .backlog_saves
-                .entry(snapshot.save_id)
-                .or_insert_with(|| snapshot.clone());
+                .insert_if_absent(tid, || snapshot.clone());
             self.prune_backlog_saves(limit);
         }
     }
@@ -12520,7 +12520,7 @@ impl<'a> SceneVm<'a> {
     }
 
     pub fn restore_backlog_snapshot(&mut self, tid: [u16; 7]) -> Result<bool> {
-        let Some(mut saved) = self.ctx.backlog_saves.get(&tid).cloned() else {
+        let Some(mut saved) = self.ctx.backlog_saves.get_snapshot(&tid)? else {
             return Ok(false);
         };
         if saved.local_stream.is_empty() {
@@ -15980,7 +15980,15 @@ mod command_dispatch_tests {
         assert_eq!(history[1].save_id, tid);
         assert_eq!(history[3].save_id, tid);
         assert_eq!(vm.ctx.backlog_saves.len(), 1);
-        assert_eq!(vm.ctx.backlog_saves[&tid].local_stream, [1]);
+        assert_eq!(
+            vm.ctx
+                .backlog_saves
+                .get_snapshot(&tid)
+                .unwrap()
+                .unwrap()
+                .local_stream,
+            [1]
+        );
     }
 
     #[test]
@@ -16070,15 +16078,22 @@ mod command_dispatch_tests {
             assert!(entry.save_id_check_flag);
             assert!(vm.ctx.has_backlog_save(entry.save_id));
         }
-        assert_eq!(vm.ctx.backlog_saves[&tid].local_stream, vec![1, 2, 3]);
+        assert_eq!(
+            vm.ctx
+                .backlog_saves
+                .get_snapshot(&tid)
+                .unwrap()
+                .unwrap()
+                .local_stream,
+            vec![1, 2, 3]
+        );
         assert_eq!(vm.ctx.globals.script.msg_back_save_cntr, 1);
 
         // A snapshot whose ID is no longer referenced by visible history is
         // dropped, matching the bounded in-memory backlog-save map.
         let stale = [2026, 12, 2, 12, 34, 56, 790];
-        vm.ctx
-            .backlog_saves
-            .insert(stale, vm.ctx.backlog_saves[&tid].clone());
+        let cloned = vm.ctx.backlog_saves.get_snapshot(&tid).unwrap().unwrap();
+        vm.ctx.backlog_saves.insert(stale, cloned);
         vm.prune_backlog_saves(1);
         assert!(!vm.ctx.backlog_saves.contains_key(&stale));
         assert!(vm.ctx.backlog_saves.contains_key(&tid));

@@ -63,6 +63,7 @@ siglus_key_recovery = { optional = true, version = "0.1.0", path = "../siglus_ke
 
 siglus_assets = { optional = true, version = "0.1.1", path = "../siglus_assets" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lz4_flex = "0.11"
 
 [[bin]]
 required-features = ["runtime"]
