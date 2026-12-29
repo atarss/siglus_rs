@@ -17,6 +17,7 @@ mod native_behavior_tests;
 pub mod opcode;
 
 pub use opcode::OpCode;
+pub mod backlog_store;
 pub mod game_display_info;
 pub mod game_title;
 pub mod gan;
@@ -595,7 +596,7 @@ pub struct CommandContext {
     // A system wipe must not overwrite the scenario's NEXT stage.
     pub(crate) backlog_wipe: Option<(BacklogWipe, globals::WipeState)>,
     /// Gp_backlog_save is session state, independent of saved history and scene resets.
-    pub(crate) backlog_saves: std::collections::HashMap<[u16; 7], LocalSaveSnapshot>,
+    pub(crate) backlog_saves: backlog_store::BacklogSaveStore,
 
     frame_clock_last: Option<crate::platform_time::Instant>,
     /// Nanoseconds left after converting wall-clock frame intervals to the
@@ -850,6 +851,10 @@ impl CommandContext {
 
     pub fn has_backlog_save(&self, tid: [u16; 7]) -> bool {
         tid != [0; 7] && self.backlog_saves.contains_key(&tid)
+    }
+
+    pub fn debug_backlog_save_memory_stats(&self) -> backlog_store::BacklogSaveMemoryStats {
+        self.backlog_saves.debug_memory_stats()
     }
 
     pub fn request_sel_point_with_result(&mut self, result: i64) {
