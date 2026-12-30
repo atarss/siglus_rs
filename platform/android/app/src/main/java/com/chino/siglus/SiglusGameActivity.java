@@ -22,6 +22,7 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Toast;
 import android.app.AlertDialog;
 import java.lang.ref.WeakReference;
@@ -176,6 +177,7 @@ public final class SiglusGameActivity extends AppCompatActivity
         super.onCreate(savedInstanceState);
 
         // Fullscreen immersive.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_player);
 
@@ -254,12 +256,28 @@ public final class SiglusGameActivity extends AppCompatActivity
         super.onDestroy();
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyImmersive();
+        }
+    }
+
     private void applyImmersive() {
         final View decor = getWindow().getDecorView();
-        WindowInsetsControllerCompat c = ViewCompat.getWindowInsetsController(decor);
-        if (c != null) {
-            c.hide(WindowInsetsCompat.Type.systemBars());
-            c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        WindowInsetsControllerCompat c = WindowCompat.getInsetsController(getWindow(), decor);
+        c.hide(WindowInsetsCompat.Type.systemBars());
+        c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @SuppressWarnings("deprecation")
+            int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN;
+            decor.setSystemUiVisibility(flags);
         }
     }
 

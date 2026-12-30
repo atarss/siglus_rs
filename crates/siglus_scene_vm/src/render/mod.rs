@@ -174,6 +174,7 @@ pub struct Renderer {
     normal_sampler: wgpu::Sampler,
     toon_sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
+    depth_format: wgpu::TextureFormat,
     depth: DepthTexture,
     surface_depth: DepthTexture,
     scene_a: RenderTargetTexture,
@@ -507,16 +508,122 @@ impl Renderer {
         height: u32,
         scale_factor: f32,
     ) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        {
+            let prefer_gl = {
+                let probe_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle()
+                });
+                match probe_instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        apply_limit_buckets: false,
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    })
+                    .await
+                {
+                    Ok(adapter) => {
+                        let info = adapter.get_info();
+                        let legacy_adreno = info.name.contains("Adreno (TM) 5");
+                        let legacy_vk10 = info.driver == "?" && info.driver_info == "?";
+                        if legacy_adreno || legacy_vk10 {
+                            log::warn!(
+                                "siglus_android Vulkan probe found legacy driver (name={:?} driver={:?}); preferring Backends::GL",
+                                info.name,
+                                info.driver,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "siglus_android Vulkan probe failed ({err}); preferring Backends::GL"
+                        );
+                        true
+                    }
+                }
+            };
+            let (first, second) = if prefer_gl {
+                (wgpu::Backends::GL, wgpu::Backends::VULKAN)
+            } else {
+                (wgpu::Backends::VULKAN, wgpu::Backends::GL)
+            };
+            match unsafe {
+                Self::new_from_raw_handles_with_backends(
+                    raw_display_handle,
+                    raw_window_handle,
+                    width,
+                    height,
+                    scale_factor,
+                    first,
+                )
+            }
+            .await
+            {
+                Ok(renderer) => Ok(renderer),
+                Err(primary_err) => {
+                    log::warn!(
+                        "siglus_android renderer init failed with {first:?} ({primary_err:#}); retrying with {second:?}"
+                    );
+                    unsafe {
+                        Self::new_from_raw_handles_with_backends(
+                            raw_display_handle,
+                            raw_window_handle,
+                            width,
+                            height,
+                            scale_factor,
+                            second,
+                        )
+                    }
+                    .await
+                    .map_err(|fallback_err| {
+                        anyhow::anyhow!(
+                            "renderer init failed on {first:?} ({primary_err:#}) and {second:?} ({fallback_err:#})"
+                        )
+                    })
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            unsafe {
+                Self::new_from_raw_handles_with_backends(
+                    raw_display_handle,
+                    raw_window_handle,
+                    width,
+                    height,
+                    scale_factor,
+                    wgpu::Backends::all(),
+                )
+            }
+            .await
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    async unsafe fn new_from_raw_handles_with_backends(
+        raw_display_handle: raw_window_handle::RawDisplayHandle,
+        raw_window_handle: raw_window_handle::RawWindowHandle,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        backends: wgpu::Backends,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = instance
-            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(raw_display_handle),
                 raw_window_handle,
             })
-            .context("create_surface_unsafe")?;
+        }
+        .context("create_surface_unsafe")?;
         Self::new_from_instance_surface(instance, surface, width, height, scale_factor).await
     }
 
@@ -601,6 +708,62 @@ impl Renderer {
             .await
             .context("request_adapter")?;
 
+        #[cfg(target_os = "android")]
+        let (device, queue) = {
+            let info = adapter.get_info();
+            let adapter_limits = adapter.limits();
+            log::warn!(
+                "siglus_android renderer adapter: name={:?} backend={:?} device_type={:?} driver={:?} driver_info={:?} max_tex_2d={}",
+                info.name,
+                info.backend,
+                info.device_type,
+                info.driver,
+                info.driver_info,
+                adapter_limits.max_texture_dimension_2d,
+            );
+            let candidates = [
+                ("default", wgpu::Limits::default()),
+                (
+                    "downlevel_defaults",
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone()),
+                ),
+                (
+                    "downlevel_webgl2_defaults",
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter_limits),
+                ),
+            ];
+            let mut last_err = None;
+            let mut result = None;
+            for (name, limits) in candidates {
+                match adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("siglus-bg-device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: limits,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(pair) => {
+                        log::warn!("siglus_android request_device succeeded with limits={name}");
+                        result = Some(pair);
+                        break;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "siglus_android request_device failed with limits={name}: {err}"
+                        );
+                        last_err = Some(err);
+                    }
+                }
+            }
+            match result {
+                Some(pair) => pair,
+                None => return Err(last_err.unwrap()).context("request_device"),
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("siglus-bg-device"),
@@ -878,9 +1041,18 @@ impl Renderer {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
+        let depth_format = choose_depth_format(&adapter);
+        #[cfg(target_os = "android")]
+        log::warn!(
+            "siglus_android depth_format={depth_format:?} (d24s8_renderable={})",
+            adapter
+                .get_texture_format_features(wgpu::TextureFormat::Depth24PlusStencil8)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        );
         let (wipe_bind_group_layout, wipe_pipeline) = create_wipe_pipeline(&device, config.format);
         let (page_wipe_bind_group_layout, page_wipe_pipeline) =
-            create_page_wipe_pipeline(&device, config.format);
+            create_page_wipe_pipeline(&device, config.format, depth_format);
 
         // The original engine starts each shared 2D vertex buffer at 32 vertices.
         // Rust emits two triangles (6 vertices) instead of four indexed vertices, so
@@ -982,8 +1154,9 @@ impl Renderer {
         // and most games never cast a 3D shadow (at 1080p they are 66 MiB).
         let internal_width = 1;
         let internal_height = 1;
-        let depth = create_depth_texture(&device, internal_width, internal_height);
-        let surface_depth = create_depth_texture(&device, config.width, config.height);
+        let depth = create_depth_texture(&device, internal_width, internal_height, depth_format);
+        let surface_depth =
+            create_depth_texture(&device, config.width, config.height, depth_format);
         let scene_a = create_render_target_texture(
             &device,
             internal_width,
@@ -1062,6 +1235,7 @@ impl Renderer {
             normal_sampler,
             toon_sampler,
             shadow_sampler,
+            depth_format,
             depth,
             surface_depth,
             scene_a,
@@ -1125,7 +1299,7 @@ impl Renderer {
         } else {
             (1, 1)
         };
-        self.depth = create_depth_texture(&self.device, width, height);
+        self.depth = create_depth_texture(&self.device, width, height, self.depth_format);
         self.scene_a = create_render_target_texture(
             &self.device,
             width,
@@ -1246,7 +1420,8 @@ impl Renderer {
         // Keep explicit reconfiguration for surface-loss recovery at the same size.
         if let Some(surface) = &self.surface { surface.configure(&self.device, &self.config); }
         if surface_changed {
-            self.surface_depth = create_depth_texture(&self.device, width, height);
+            self.surface_depth =
+                create_depth_texture(&self.device, width, height, self.depth_format);
         }
         if previous_logical_size != self.logical_size() {
             self.recreate_logical_render_targets();
@@ -2623,7 +2798,7 @@ impl Renderer {
                     ) {
                         wgpu::TextureFormat::Depth16Unorm
                     } else {
-                        wgpu::TextureFormat::Depth32Float
+                        self.depth_format
                     },
                     depth_write_enabled: Some(depth.depth_write),
                     depth_compare: Some(if depth.use_depth {
@@ -3750,14 +3925,30 @@ fn create_render_target_texture(
     }
 }
 
-fn create_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> DepthTexture {
-    create_depth_texture_with_format(
-        device,
-        width,
-        height,
+fn choose_depth_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
+    for format in [
         wgpu::TextureFormat::Depth32Float,
-        "siglus-depth",
-    )
+        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth16Unorm,
+    ] {
+        if adapter
+            .get_texture_format_features(format)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return format;
+        }
+    }
+    wgpu::TextureFormat::Depth16Unorm
+}
+
+fn create_depth_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> DepthTexture {
+    create_depth_texture_with_format(device, width, height, format, "siglus-depth")
 }
 
 fn create_depth_texture_with_format(
@@ -3865,6 +4056,7 @@ fn create_wipe_pipeline(
 fn create_page_wipe_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
 ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("siglus-page-wipe-bind-group-layout"),
@@ -3924,7 +4116,7 @@ fn create_page_wipe_pipeline(
             conservative: false,
         },
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
+            format: depth_format,
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),

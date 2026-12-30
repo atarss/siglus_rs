@@ -1,13 +1,17 @@
 package com.chino.siglus;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -16,15 +20,18 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -46,9 +53,15 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
     private GridLayoutManager layoutManager;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private boolean pendingManualPathImport = false;
 
     private final ActivityResultLauncher<Uri> openTreeLauncher =
             registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), this::onImportTreeSelected);
+
+    private final ActivityResultLauncher<String[]> legacyStoragePermissionLauncher =
+            registerForActivityResult(
+                    new ActivityResultContracts.RequestMultiplePermissions(),
+                    this::onLegacyStoragePermissionsResult);
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -85,10 +98,14 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
         busyText = findViewById(R.id.busy_text);
 
         Button importBtn = findViewById(R.id.btn_import);
-        importBtn.setOnClickListener(v -> startImportFlow());
+        importBtn.setOnClickListener(v -> startImportFlow(false));
+        importBtn.setOnLongClickListener(v -> {
+            startImportFlow(true);
+            return true;
+        });
         Button refreshBtn = findViewById(R.id.btn_refresh);
         refreshBtn.setOnClickListener(v -> refreshAll());
-        emptyView.setOnClickListener(v -> startImportFlow());
+        emptyView.setOnClickListener(v -> startImportFlow(false));
 
         refresh();
     }
@@ -130,12 +147,43 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
     // Import
     // ------------------------------------------------------------------
 
-    private void startImportFlow() {
+    private void startImportFlow(boolean manualPath) {
         if (!hasAllFilesAccess()) {
-            showAllFilesAccessPrompt();
+            pendingManualPathImport = manualPath;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                showAllFilesAccessPrompt();
+            } else {
+                legacyStoragePermissionLauncher.launch(new String[] {
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                });
+            }
             return;
         }
-        openTreeLauncher.launch(null);
+        launchImportPicker(manualPath);
+    }
+
+    private void launchImportPicker(boolean manualPath) {
+        if (manualPath) {
+            showManualPathDialog();
+            return;
+        }
+        try {
+            openTreeLauncher.launch(null);
+        } catch (Throwable t) {
+            // Some legacy OEM ROMs (e.g. MIUI 10 on Android 8.1) may lack or disable DocumentsUI.
+            showManualPathDialog();
+        }
+    }
+
+    private void onLegacyStoragePermissionsResult(Map<String, Boolean> result) {
+        boolean manual = pendingManualPathImport;
+        pendingManualPathImport = false;
+        if (hasAllFilesAccess()) {
+            launchImportPicker(manual);
+        } else {
+            showLegacyStoragePermissionPrompt();
+        }
     }
 
     private boolean hasAllFilesAccess() {
@@ -143,7 +191,62 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             return Environment.isExternalStorageManager();
         }
-        return true;
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void showLegacyStoragePermissionPrompt() {
+        new AlertDialog.Builder(this)
+                .setTitle("Grant Storage Permission")
+                .setMessage("Games are played and saved in place without copying, which requires Storage read/write permission. Please enable Storage permission in App Settings, then import again.")
+                .setPositiveButton("Open Settings", (d, w) -> {
+                    Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    i.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showManualPathDialog() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        File ext = Environment.getExternalStorageDirectory();
+        String defaultDir = ext != null ? ext.getAbsolutePath() : "/storage/emulated/0";
+        input.setText(defaultDir + "/");
+        input.setSelection(input.getText().length());
+
+        new AlertDialog.Builder(this)
+                .setTitle("Import by Folder Path")
+                .setMessage("Enter the full path to a game folder (or parent folder containing games):")
+                .setView(input)
+                .setPositiveButton("Import", (d, w) -> {
+                    String path = input.getText() != null ? input.getText().toString().trim() : "";
+                    if (path.isEmpty()) return;
+                    File dir = new File(path);
+                    if (!dir.isDirectory()) {
+                        Toast.makeText(this, "Folder not found: " + path, Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    importFolderPath(dir.getAbsolutePath());
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void importFolderPath(String folderPath) {
+        setBusy(getString(R.string.scanning));
+        worker.execute(() -> {
+            GameLibrary.ImportReport report = new GameLibrary.ImportReport();
+            library.importPaths(Collections.singletonList(folderPath), report);
+            runOnUiThread(() -> {
+                setBusy(null);
+                refresh();
+                showImportReport(report);
+            });
+        });
     }
 
     private void showAllFilesAccessPrompt() {
@@ -223,7 +326,8 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
                 .setTitle(title)
                 .setMessage(msg.toString().trim())
                 .setPositiveButton("OK", null)
-                .setNeutralButton("Import More", (d, w) -> startImportFlow())
+                .setNeutralButton("Import More", (d, w) -> startImportFlow(false))
+                .setNegativeButton("Enter Path", (d, w) -> startImportFlow(true))
                 .show();
     }
 
